@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# generated dataset + scratch output — regenerate with `python -m src.datagen`
+data/
+
+# machine-local Claude Code permissions (settings.json is the shareable one)
+.claude/settings.local.json
+
+# Spark/Derby local metastore droppings
+metastore_db/
+derby.log
+spark-warehouse/

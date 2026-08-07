@@ -1,0 +1,5 @@
+pyspark==4.0.1
+duckdb>=1.1
+pandas>=2.2
+pyarrow>=17
+pytest>=8.0
