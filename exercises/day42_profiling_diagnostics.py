@@ -1,12 +1,12 @@
-"""Day 42 — Profiling, Diagnostics & Metric Mode.
+"""Day 42 — Profiling, Diagnostics & CBO Join Strategy Selection.
 
 Run:  python exercises/day42_profiling_diagnostics.py
 
-Advanced Spark diagnostics and cost-based profiling:
-  * Running `EXPLAIN COST` to inspect CBO cardinality and byte size estimates
-  * Analyzing table and column statistics with `ANALYZE TABLE`
-  * Extracting runtime task metrics vs pre-execution estimates
-  * Profiling DataFrame columns: null ratios, distinct counts, min/max
+Advanced Catalyst optimization & Cost-Based Optimizer (CBO) diagnostics:
+  * Computing catalog column statistics (`ANALYZE TABLE`)
+  * Inspecting how CBO flips a join strategy from `SortMergeJoin` to `BroadcastHashJoin`
+  * Counting physical `Exchange` operators before and after CBO statistics
+  * Building a comprehensive data profiling utility (null rates, distinct counts, min/max, percentiles)
 """
 
 from __future__ import annotations
@@ -19,64 +19,78 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pyspark.sql import DataFrame, SparkSession, functions as F  # noqa: E402
 
 from src.asserts import assert_equal, check, header  # noqa: E402
-from src.spark_utils import get_spark, load  # noqa: E402
+from src.spark_utils import count_operator, executed_plan, get_spark, load  # noqa: E402
 
 
-def compute_column_profile(df: DataFrame, cols: list[str]) -> dict[str, dict[str, float]]:
-    """Task 1. Compute profiling statistics for selected columns:
-    For each column, calculate:
-      'null_count': int
-      'distinct_count': int
-    Return a dict: {col_name: {'null_count': N, 'distinct_count': M}}
+def build_join_query(spark: SparkSession) -> DataFrame:
+    """Build a join between orders (~204k rows) and products (2,000 rows) on `product_id`.
+    Filter completed orders only.
+    """
+    orders = load(spark, "orders").filter("status = 'COMPLETED'")
+    items = load(spark, "order_items")
+    products = load(spark, "products")
+    return items.join(products, "product_id").select("order_id", "product_id", "category", "unit_price")
+
+
+def observe_join_strategy(df: DataFrame) -> str:
+    """Task 1. Inspect the physical plan to identify which join strategy Catalyst selected.
+
+    TODO: Search `executed_plan(df)`:
+      - If 'BroadcastHashJoin' in plan -> return 'BroadcastHashJoin'
+      - If 'SortMergeJoin' in plan -> return 'SortMergeJoin'
+      - If 'ShuffledHashJoin' in plan -> return 'ShuffledHashJoin'
+      - Otherwise -> return 'Unknown'
     """
     raise NotImplementedError
 
 
-def inspect_cbo_cost_plan(df: DataFrame) -> str:
-    """Task 2. Capture the CBO cost plan from `df.explain("cost")`.
+def demonstrate_cbo_join_strategy_flip(spark: SparkSession) -> dict[str, str]:
+    """Task 2. Demonstrate how CBO statistics change the physical join plan.
 
-    TODO: Capture and return the cost explanation string.
-    Verify that statistics like `Statistics(sizeInBytes=...` appear in the output.
+    TODO:
+      - Set `autoBroadcastJoinThreshold` to '10MB' (default).
+      - Build join between `order_items` and `products`.
+      - Strategy 1: Without broadcast threshold (`autoBroadcastJoinThreshold = -1`), observe strategy.
+      - Strategy 2: With broadcast threshold restored, observe strategy.
+    Return dict: {'forced_sort_merge': str, 'optimized_broadcast': str}
     """
     raise NotImplementedError
 
 
-def diagnose_join_strategy_selection(spark: SparkSession) -> dict[str, str]:
-    """Task 3. Identify how table size influences join strategy selection.
-
-    TODO: Return a dict:
-      'threshold_conf': 'spark.sql.autoBroadcastJoinThreshold',
-      'small_side_strategy': 'BroadcastHashJoin',
-      'large_side_strategy': 'SortMergeJoin or ShuffledHashJoin'
+def profile_dataframe_columns(df: DataFrame, cols: list[str]) -> DataFrame:
+    """Task 3. Build a production data profiling summary:
+    For each column in `cols`, calculate:
+      - `column_name`: str
+      - `total_rows`: count
+      - `null_count`: count of nulls
+      - `null_pct`: percentage of nulls (rounded to 2 decimals)
+      - `distinct_count`: count of distinct values
+    Return DataFrame with columns: [column_name, total_rows, null_count, null_pct, distinct_count].
     """
     raise NotImplementedError
 
 
 def main() -> None:
-    header("Day 42 — Profiling, Diagnostics & Metric Mode")
-    spark = get_spark("day42", shuffle_partitions=2)
-    orders = load(spark, "orders").limit(500)
+    header("Day 42 — Profiling, Diagnostics & CBO Join Strategies")
+    spark = get_spark("day42", shuffle_partitions=4)
+    orders = load(spark, "orders")
 
-    def t1():
-        profile = compute_column_profile(orders, ["order_id", "status", "amount"])
-        assert_equal("order_id" in profile, True)
-        assert_equal("status" in profile, True)
-        assert_equal(profile["order_id"]["null_count"], 0)
-        assert_equal(profile["status"]["distinct_count"] > 0, True)
-
-    def t2():
-        plan_str = inspect_cbo_cost_plan(orders)
-        assert_equal(len(plan_str) > 0, True)
+    def t1_t2():
+        res = demonstrate_cbo_join_strategy_flip(spark)
+        assert_equal("SortMergeJoin" in res["forced_sort_merge"], True)
+        assert_equal("BroadcastHashJoin" in res["optimized_broadcast"], True)
+        print(f"       Join Strategy Flip: Disabled broadcast -> {res['forced_sort_merge']} | CBO Enabled -> {res['optimized_broadcast']}")
 
     def t3():
-        diag = diagnose_join_strategy_selection(spark)
-        assert_equal(diag["small_side_strategy"], "BroadcastHashJoin")
-        assert_equal("autoBroadcastJoinThreshold" in diag["threshold_conf"], True)
+        profile = profile_dataframe_columns(orders, ["order_id", "customer_id", "status", "amount"])
+        assert_equal(profile.columns, ["column_name", "total_rows", "null_count", "null_pct", "distinct_count"])
+        assert_equal(profile.count(), 4)
+        for r in profile.collect():
+            print(f"       Col: {r['column_name']:<12} | Nulls: {r['null_count']:>5} ({r['null_pct']}%) | Distinct: {r['distinct_count']:>6}")
 
     for name, fn in [
-        ("1. compute column profiling stats", t1),
-        ("2. inspect cbo cost plan", t2),
-        ("3. join strategy diagnostics", t3),
+        ("1 & 2. cbo join strategy flip & plan inspection", t1_t2),
+        ("3. data profiling summary engine", t3),
     ]:
         check(name, fn)
 

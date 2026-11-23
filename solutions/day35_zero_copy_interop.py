@@ -3,63 +3,69 @@
 from __future__ import annotations
 
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import duckdb  # noqa: E402
 import polars as pl  # noqa: E402
-from pyspark.sql import DataFrame, SparkSession  # noqa: E402
+from pyspark.sql import DataFrame, SparkSession, functions as F  # noqa: E402
 
 import exercises.day35_zero_copy_interop as ex  # noqa: E402
 
 
-def spark_to_polars_via_arrow(spark_df: DataFrame) -> pl.DataFrame:
-    arrow_tbl = spark_df.toArrow()
-    return pl.from_arrow(arrow_tbl)
+def spark_aggregate_orders(orders: DataFrame) -> DataFrame:
+    return (
+        orders.filter(F.col("status") == "COMPLETED")
+        .groupBy("order_date")
+        .agg(
+            F.count("order_id").alias("order_count"),
+            F.round(F.sum("amount"), 2).alias("total_revenue"),
+        )
+        .orderBy("order_date")
+    )
 
 
-def polars_to_spark_via_arrow(spark: SparkSession, pl_df: pl.DataFrame) -> DataFrame:
-    arrow_tbl = pl_df.to_arrow()
-    return spark.createDataFrame(arrow_tbl)
+def polars_rolling_revenue(spark_summary: DataFrame) -> pl.DataFrame:
+    # 1. Zero-copy export to PyArrow
+    arrow_tbl = spark_summary.toArrow()
+    # 2. Zero-copy handshake into Polars
+    pl_df = pl.from_arrow(arrow_tbl)
+    # 3. Vectorized Polars rolling computation
+    return pl_df.with_columns(
+        pl.col("total_revenue")
+        .rolling_mean(window_size=3)
+        .alias("rolling_avg_rev")
+    )
 
 
-def query_spark_via_duckdb(spark_df: DataFrame, sql_query: str) -> pl.DataFrame:
-    arrow_tbl = spark_df.toArrow()
+def duckdb_olap_query_on_arrow(pl_df: pl.DataFrame) -> tuple[float, int]:
+    # Pass Arrow memory pointers straight to DuckDB
+    arrow_data = pl_df.to_arrow()
     con = duckdb.connect()
-    con.register("arrow_tbl", arrow_tbl)
-    return con.execute(sql_query).pl()
+    con.register("daily_stats", arrow_data)
+    res = con.execute("""
+        SELECT
+            ROUND(SUM(total_revenue), 2) AS tot_rev,
+            COUNT(*) AS n_days
+        FROM daily_stats
+        WHERE rolling_avg_rev IS NOT NULL
+    """).fetchone()
+    return float(res[0]), int(res[1])
 
 
-def compare_to_pandas_vs_arrow(spark_df: DataFrame) -> dict[str, float]:
-    t0 = time.perf_counter()
-    _ = spark_df.toPandas()
-    p_time = time.perf_counter() - t0
-
-    t1 = time.perf_counter()
-    _ = spark_df.toArrow()
-    a_time = time.perf_counter() - t1
-
-    return {
-        "to_pandas_sec": p_time,
-        "to_arrow_sec": a_time,
-    }
-
-
-ex.spark_to_polars_via_arrow = spark_to_polars_via_arrow
-ex.polars_to_spark_via_arrow = polars_to_spark_via_arrow
-ex.query_spark_via_duckdb = query_spark_via_duckdb
-ex.compare_to_pandas_vs_arrow = compare_to_pandas_vs_arrow
+ex.spark_aggregate_orders = spark_aggregate_orders
+ex.polars_rolling_revenue = polars_rolling_revenue
+ex.duckdb_olap_query_on_arrow = duckdb_olap_query_on_arrow
 
 if __name__ == "__main__":
     ex.main()
     print("""
 Notes worth internalising
-  * Spark 4.0 toArrow() bypasses Pandas serialization entirely.
-  * Polars and DuckDB share Apache Arrow's columnar in-memory layout:
-    - pl.from_arrow(arrow_table) is essentially a pointer swap with zero copies.
-    - DuckDB registers Arrow tables in-memory and executes vectorized OLAP queries directly.
-  * Bottleneck consideration: toArrow() collects data to the driver node. Always aggregate
-    or filter in Spark before pulling Arrow batches into single-node tools.
+  * In modern data stacks, Spark, Polars, and DuckDB are complementary, not mutually exclusive:
+    1. Spark chews through massive distributed datasets on disk, joins them, and aggregates.
+    2. Spark exports the aggregated result zero-copy via `df.toArrow()` to driver memory.
+    3. Polars / DuckDB perform single-node vectorized calculations (rolling windows, ASOF joins)
+       in milliseconds without intermediate Parquet disk writes.
+  * The handshake: `df.toArrow() -> pl.from_arrow() -> duckdb.arrow()` operates on shared C memory!
 """)

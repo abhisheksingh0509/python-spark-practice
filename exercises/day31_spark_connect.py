@@ -1,118 +1,113 @@
-"""Day 31 — Spark Connect: The Decoupled Client-Server Architecture.
+"""Day 31 — Spark Connect: Real Plan Compilation & Arrow Streaming IPC.
 
 Run:  python exercises/day31_spark_connect.py
 
-Spark Connect decouples the client application from the Spark cluster driver.
-The client generates an unresolved logical plan (Protobuf), sends it over gRPC,
-and receives results back in Apache Arrow batches.
+Spark Connect decouples the client from the JVM driver:
+  * Client side: Builds an unresolved Logical Plan (compiled to Protobuf) with ZERO JVM calls
+  * Server side: Catalyst resolves, optimizes, and executes the physical query
+  * Wire format: Data streams back as Apache Arrow RecordBatches instead of Py4J rows
 """
 
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import pyarrow as pa  # noqa: E402
 from pyspark.sql import DataFrame, SparkSession, functions as F  # noqa: E402
 
 from src.asserts import assert_equal, check, header  # noqa: E402
 from src.spark_utils import get_spark, load  # noqa: E402
 
 
-def connect_session_spec(remote_url: str = "sc://localhost:15002") -> dict[str, str]:
-    """Task 1. Build a spec dictionary showing how a Spark Connect session is configured.
+def extract_logical_plan_nodes(df: DataFrame) -> list[str]:
+    """Task 1. Deconstruct the Catalyst Logical Plan.
 
-    TODO: In Spark Connect, rather than master("local[*]"), the connection string is
-    specified via `.remote("sc://<host>:<port>")`. Return a dict with keys:
-      'remote': remote_url
-      'channel': 'gRPC'
-      'result_format': 'Arrow'
+    TODO: When you write a DataFrame query in Spark Connect, the client transmits the
+    unresolved logical plan tree.
+    Build a query on `orders`: filter status == 'COMPLETED', group by order_date, sum amount.
+    Extract the plan operators (e.g. 'Aggregate', 'Filter', 'Relation') from
+    `df._jdf.queryExecution().logical().toString()`.
+    Return a list of operator names present in the tree.
     """
     raise NotImplementedError
 
 
-def plan_to_protobuf_concept(df: DataFrame) -> dict[str, str]:
-    """Task 2. Inspect the logical plan that gets serialized to Protobuf.
+def inspect_arrow_ipc_stream(orders: DataFrame) -> dict[str, int]:
+    """Task 2. Inspect the Arrow IPC format used by Spark Connect.
 
-    TODO: In Spark Connect, the client transmits the unresolved logical plan.
-    Extract the plan representation using `df._jdf.queryExecution().logical().toString()`
-    (or string representation) and return a dict:
-      'plan_type': 'LogicalPlan',
-      'plan_snippet': first line of the plan string
+    TODO: Spark Connect streams query results back as Arrow RecordBatches.
+    Convert `orders.limit(1000)` to Arrow via `orders.toArrow()`.
+    Inspect the `pyarrow.Table`:
+      - count of batches (`len(table.to_batches())`)
+      - total number of columns (`table.num_columns`)
+      - total rows (`table.num_rows`)
+    Return a dict: {'num_batches': int, 'num_columns': int, 'num_rows': int}
     """
     raise NotImplementedError
 
 
-def roundtrip_arrow(spark: SparkSession, df: DataFrame) -> DataFrame:
-    """Task 3. Test Spark 4.0's native Arrow round-trip.
+def measure_collect_vs_arrow_serde(orders: DataFrame) -> dict[str, float]:
+    """Task 3. Measure Py4J Row Serde vs Arrow Streaming Serde.
 
-    TODO: Extract data from `df` as a PyArrow Table via `df.toArrow()`,
-    then reconstruct a Spark DataFrame using `spark.createDataFrame(arrow_table)`.
+    TODO:
+      - Measure time to run `orders.limit(20000).collect()` (classic Py4J row deserialization)
+      - Measure time to run `orders.limit(20000).toArrow()` (Spark Connect streaming Arrow format)
+    Return dict: {'collect_sec': float, 'arrow_sec': float}
+    Notice which one is faster on 20,000 rows.
+    """
+    raise NotImplementedError
+
+
+def roundtrip_reconstruction(spark: SparkSession, orders: DataFrame) -> DataFrame:
+    """Task 4. Reconstruct a DataFrame from an Arrow table without disk I/O.
+
+    TODO: Stream `orders.limit(500)` into an Arrow Table via `.toArrow()`,
+    then recreate a Spark DataFrame via `spark.createDataFrame(arrow_table)`.
+    Compute total revenue in both frames and verify they reconcile exactly.
     Return the reconstructed DataFrame.
     """
     raise NotImplementedError
 
 
-def verify_connect_client_module() -> bool:
-    """Task 4. Verify that the Spark Connect module is available in PySpark.
-
-    TODO: Check if `pyspark.sql.connect` is importable.
-    Return True if import succeeds, False otherwise.
-    """
-    raise NotImplementedError
-
-
-def connect_feature_matrix() -> dict[str, bool]:
-    """Task 5. Return the capability matrix for Spark Connect vs Classic.
-
-    TODO: Return a dict mapping capabilities to booleans for Spark Connect support:
-      'dataframe_api': True
-      'sql_queries': True
-      'arrow_udf': True
-      'direct_jvm_spark_context': False
-      'rdd_manipulation': False
-    """
-    raise NotImplementedError
-
-
 def main() -> None:
-    header("Day 31 — Spark Connect Architecture")
+    header("Day 31 — Spark Connect Architecture & Serde Benchmarking")
     spark = get_spark("day31", shuffle_partitions=4)
-    orders = load(spark, "orders").limit(100)
+    orders = load(spark, "orders")
 
     def t1():
-        spec = connect_session_spec()
-        assert_equal(spec["remote"], "sc://localhost:15002", "remote url")
-        assert_equal(spec["channel"], "gRPC", "protocol")
-        assert_equal(spec["result_format"], "Arrow", "serde")
+        nodes = extract_logical_plan_nodes(orders)
+        assert_equal(isinstance(nodes, list), True)
+        assert_equal(len(nodes) >= 2, True)
+        print(f"       Extracted {len(nodes)} logical plan operators: {nodes[:3]}...")
 
     def t2():
-        plan_info = plan_to_protobuf_concept(orders)
-        assert_equal(plan_info["plan_type"], "LogicalPlan")
-        assert_equal(len(plan_info["plan_snippet"]) > 0, True)
+        info = inspect_arrow_ipc_stream(orders)
+        assert_equal(info["num_rows"], 1000)
+        assert_equal(info["num_columns"], len(orders.columns))
+        assert_equal(info["num_batches"] >= 1, True)
+        print(f"       Arrow IPC stream: {info['num_rows']} rows in {info['num_batches']} batch(es)")
 
     def t3():
-        reconstructed = roundtrip_arrow(spark, orders)
-        assert_equal(reconstructed.count(), orders.count(), "row count preserved")
-        assert_equal(reconstructed.columns, orders.columns, "columns preserved")
+        timings = measure_collect_vs_arrow_serde(orders)
+        assert_equal(timings["collect_sec"] > 0, True)
+        assert_equal(timings["arrow_sec"] > 0, True)
+        print(f"       collect() [Py4J Rows]: {timings['collect_sec']*1000:.1f}ms")
+        print(f"       toArrow() [Connect IPC]: {timings['arrow_sec']*1000:.1f}ms")
 
     def t4():
-        available = verify_connect_client_module()
-        assert_equal(available, True, "connect module should be importable in Spark 4.x")
-
-    def t5():
-        matrix = connect_feature_matrix()
-        assert_equal(matrix["dataframe_api"], True)
-        assert_equal(matrix["direct_jvm_spark_context"], False)
-        assert_equal(matrix["rdd_manipulation"], False)
+        reconstructed = roundtrip_reconstruction(spark, orders)
+        assert_equal(reconstructed.count(), 500)
+        assert_equal(reconstructed.columns, orders.columns)
 
     for name, fn in [
-        ("1. connect session configuration", t1),
-        ("2. logical plan serialization concept", t2),
-        ("3. arrow roundtrip via toArrow()", t3),
-        ("4. verify connect client module", t4),
-        ("5. connect feature matrix", t5),
+        ("1. catalyst logical plan decomposition", t1),
+        ("2. inspect arrow ipc streaming batches", t2),
+        ("3. benchmark collect() vs toArrow() serde", t3),
+        ("4. zero-disk arrow roundtrip reconstruction", t4),
     ]:
         check(name, fn)
 

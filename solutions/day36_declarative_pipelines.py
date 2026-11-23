@@ -10,73 +10,67 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pyspark.sql import DataFrame, SparkSession, functions as F  # noqa: E402
 
 import exercises.day36_declarative_pipelines as ex  # noqa: E402
-from exercises.day36_declarative_pipelines import DeclarativePipelineContext  # noqa: E402
-from src.spark_utils import load  # noqa: E402
+from src.spark_utils import path  # noqa: E402
 
 
-def define_sdp_medallion_graph(ctx: DeclarativePipelineContext) -> None:
-    orders = load(ctx.spark, "orders").limit(1000)
-    bronze = orders.withColumn("_ingest_ts", F.current_timestamp())
-    ctx.streaming_table("bronze", bronze)
+def build_bronze_tickets(spark: SparkSession) -> DataFrame:
+    tickets_path = path("raw", "tickets.json")
+    return (
+        spark.read.text(tickets_path)
+        .withColumn("_ingest_ts", F.current_timestamp())
+        .withColumn("_source_file", F.lit("raw/tickets.json"))
+    )
 
-    # Attach declarative expectation contract
-    ctx.expect_or_drop("silver", "valid_amount", "amount >= 0")
-    ctx.expect_or_drop("silver", "valid_status", "status IS NOT NULL")
 
-    def silver_view(c: DeclarativePipelineContext) -> DataFrame:
-        b = c.tables["bronze"]
-        return b.dropDuplicates(["order_id"])
+def parse_and_apply_expectations(bronze_df: DataFrame) -> tuple[DataFrame, DataFrame]:
+    # Extract fields from JSON
+    parsed = bronze_df.select(
+        F.get_json_object("value", "$.ticket_id").cast("int").alias("ticket_id"),
+        F.get_json_object("value", "$.customer_id").alias("customer_id"),
+        F.get_json_object("value", "$.priority").alias("priority"),
+        F.get_json_object("value", "$.description").alias("description"),
+        "_ingest_ts",
+    )
 
-    ctx.materialized_view("silver", silver_view)
+    valid_prio = "priority IN ('HIGH', 'MEDIUM', 'LOW', 'CRITICAL')"
+    valid_id = "ticket_id IS NOT NULL"
 
-    def gold_view(c: DeclarativePipelineContext) -> DataFrame:
-        s = c.tables["silver"]
-        return s.groupBy("status").agg(
-            F.count("order_id").alias("n_orders"),
-            F.round(F.sum("amount"), 2).alias("revenue"),
+    # Evaluate rules
+    with_flags = parsed.withColumn(
+        "violation_reason",
+        F.when(F.col("ticket_id").isNull(), "NULL_TICKET_ID")
+        .when(~F.expr(valid_prio), "INVALID_PRIORITY")
+        .otherwise(F.lit(None)),
+    )
+
+    silver_valid = with_flags.filter(F.col("violation_reason").isNull()).drop("violation_reason")
+    quarantine = with_flags.filter(F.col("violation_reason").isNotNull())
+
+    return silver_valid, quarantine
+
+
+def build_gold_ticket_metrics(silver_df: DataFrame) -> DataFrame:
+    return (
+        silver_df.groupBy("priority")
+        .agg(
+            F.count("ticket_id").alias("ticket_count"),
+            F.countDistinct("customer_id").alias("unique_customers"),
         )
-
-    ctx.materialized_view("gold", gold_view)
-
-
-def execute_sdp_pipeline(ctx: DeclarativePipelineContext) -> dict[str, int]:
-    # 1. Update bronze
-    b_df = ctx.tables["bronze"]
-    b_count = b_df.count()
-
-    # 2. Update silver with expectation filtering
-    s_df = ctx.tables["silver"]
-    for rule_name, pred, action in ctx.expectations.get("silver", []):
-        if action == "drop":
-            s_df = s_df.filter(pred)
-    ctx.tables["silver"] = s_df
-    s_count = s_df.count()
-
-    # 3. Update gold
-    g_df = ctx.tables["gold"]
-    g_count = g_df.count()
-
-    return {
-        "bronze": b_count,
-        "silver": s_count,
-        "gold": g_count,
-    }
+        .orderBy(F.col("ticket_count").desc())
+    )
 
 
-ex.define_sdp_medallion_graph = define_sdp_medallion_graph
-ex.execute_sdp_pipeline = execute_sdp_pipeline
+ex.build_bronze_tickets = build_bronze_tickets
+ex.parse_and_apply_expectations = parse_and_apply_expectations
+ex.build_gold_ticket_metrics = build_gold_ticket_metrics
 
 if __name__ == "__main__":
     ex.main()
     print("""
 Notes worth internalising
-  * Spark 4.3 Declarative Pipelines (SDP) replaces imperative workflow glue:
-    ```python
-    @materialized_view
-    @expect_or_drop("valid_amount", "amount >= 0")
-    def silver_orders():
-        return spark.readStream.table("bronze_orders").dropDuplicates(["order_id"])
-    ```
-  * Spark automatically parses table dependencies, discovers the topological DAG order,
-    and manages incremental checkpoint state across updates.
+  * In Spark Declarative Pipelines (SDP), expectations (@expect / expect_or_drop) are part
+    of the declared dataset definition rather than manual procedural filter calls.
+  * Bad records are partitioned into a quarantine dataset with violation reasons, preventing
+    dirty inputs from silently poisoning downstream Gold aggregates.
+  * Downstream Gold views automatically depend on clean Silver outputs via declared lineage.
 """)

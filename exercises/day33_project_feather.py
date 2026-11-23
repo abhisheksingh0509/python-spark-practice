@@ -1,11 +1,11 @@
-"""Day 33 — Project Feather: Small-Data and Single-Node Acceleration.
+"""Day 33 — Project Feather: Small-Data Acceleration & Catalyst Planning Overhead.
 
 Run:  python exercises/day33_project_feather.py
 
-Project Feather targets small-data / single-node Spark execution:
-  * Eliminates Catalyst multi-pass analysis loops
-  * Bypasses distributed shuffle exchanges for single-partition workloads
-  * Arrow-native caching
+Project Feather addresses the "Spark latency tax" on small datasets (<100MB):
+  * Catalyst planning overhead on deep transformation chains
+  * Single-partition execution: bypassing distributed shuffle stages for small data
+  * In-memory Arrow Cache vs Tungsten UnsafeRow deserialization
 """
 
 from __future__ import annotations
@@ -19,80 +19,77 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pyspark.sql import DataFrame, SparkSession, functions as F  # noqa: E402
 
 from src.asserts import assert_equal, check, header  # noqa: E402
-from src.spark_utils import count_operator, get_spark  # noqa: E402
+from src.spark_utils import count_operator, get_spark, load  # noqa: E402
 
 
-def measure_small_query_latency(spark: SparkSession, n_rows: int = 100) -> float:
-    """Task 1. Measure the latency of creating and aggregating a small in-memory DataFrame.
+def measure_catalyst_planning_tax(spark: SparkSession, chain_length: int = 15) -> dict[str, float]:
+    """Task 1. Measure the Catalyst planning latency vs execution latency on a small dataset.
 
-    TODO: Create a small DataFrame from `range(n_rows)`, apply `.filter("id % 2 == 0").count()`.
-    Measure and return the wall-clock execution time in seconds.
+    Take `products` (2,000 rows). Chain `chain_length` filters sequentially:
+      df.filter("price > 10").filter("price > 15")...
+    TODO:
+      - Measure wall-clock time to analyze and optimize the plan: `df._jdf.queryExecution().optimizedPlan()`
+      - Measure wall-clock time to execute `df.count()`
+    Return dict: {'planning_ms': float, 'execution_ms': float, 'planning_ratio': float (planning / execution)}
+    Notice that on small data, Catalyst planning often takes MORE time than the actual query!
     """
     raise NotImplementedError
 
 
-def verify_single_partition_plan(df: DataFrame) -> bool:
-    """Task 2. Verify that a coalesced single-partition DataFrame avoids Exchange operators.
+def eliminate_unnecessary_shuffles(spark: SparkSession) -> tuple[DataFrame, int]:
+    """Task 2. Single-partition plan optimization.
 
-    TODO: When a DataFrame has 1 partition, check if `Exchange` (shuffle) appears in its
-    physical plan. Return True if Exchange count == 0, False otherwise.
+    Suppose you are joining `products` (2,000 rows) with a tiny lookup table of 5 tax categories.
+    A naive `join` on non-broadcastable threshold triggers 2 `Exchange` (shuffle) operators.
+    TODO:
+      - Coalesce both small tables to 1 partition or force broadcast so that
+        the physical plan has ZERO `Exchange` operators.
+      - Return (joined_df, exchange_count).
     """
     raise NotImplementedError
 
 
-def arrow_cache_concept() -> dict[str, str]:
-    """Task 3. Feather Arrow-native cache architecture.
+def benchmark_arrow_cache_vs_uncached(orders: DataFrame) -> dict[str, float]:
+    """Task 3. In-memory caching performance on small-medium datasets.
 
-    TODO: Return a dict defining the characteristics of Project Feather's cache format:
-      'memory_format': 'Arrow',
-      'zero_copy_python_read': 'true',
-      'serde_overhead': 'minimal'
-    """
-    raise NotImplementedError
-
-
-def benchmark_planning_vs_execution(spark: SparkSession) -> dict[str, float]:
-    """Task 4. Measure planning time vs execution time for a small DataFrame.
-
-    TODO: Construct a 10-step transformation chain (e.g. 10 `.filter()` calls).
-    Measure time to call `df.explain()` (planning) vs `df.count()` (execution).
-    Return a dict:
-      'planning_sec': float,
-      'execution_sec': float
+    Take `orders.limit(10000)`. Run an aggregation query:
+      df.groupBy("order_date").agg(F.sum("amount"), F.count("order_id"))
+    TODO:
+      - Run query 3 times uncached and average execution time in ms.
+      - Cache the DataFrame (`df.cache()`), trigger evaluation with `df.count()`.
+      - Run the same query 3 times cached and average execution time in ms.
+    Return dict: {'uncached_ms': float, 'cached_ms': float, 'speedup': float}
     """
     raise NotImplementedError
 
 
 def main() -> None:
-    header("Day 33 — Project Feather")
-    spark = get_spark("day33", shuffle_partitions=1)
+    header("Day 33 — Project Feather: Small-Data Acceleration")
+    spark = get_spark("day33", shuffle_partitions=4)
+    orders = load(spark, "orders")
 
     def t1():
-        elapsed = measure_small_query_latency(spark, 100)
-        assert_equal(elapsed >= 0.0, True)
-        print(f"       100 rows count latency: {elapsed * 1000:.1f}ms")
+        timings = measure_catalyst_planning_tax(spark, 15)
+        assert_equal(timings["planning_ms"] > 0, True)
+        assert_equal(timings["execution_ms"] > 0, True)
+        print(f"       15-step chain: Planning={timings['planning_ms']:.1f}ms | Execution={timings['execution_ms']:.1f}ms")
+        print(f"       Planning accounts for {timings['planning_ratio']*100:.1f}% of total query time!")
 
     def t2():
-        df = spark.range(100).coalesce(1).filter("id > 10")
-        no_exchange = verify_single_partition_plan(df)
-        assert_equal(no_exchange, True, "coalesced single partition should have 0 exchanges")
+        df, exchanges = eliminate_unnecessary_shuffles(spark)
+        assert_equal(exchanges, 0, "Optimized plan must have 0 Exchange operators")
+        assert_equal(df.count() > 0, True)
+        print("       Bypassed distributed shuffle: 0 Exchange operators in physical plan.")
 
     def t3():
-        c = arrow_cache_concept()
-        assert_equal(c["memory_format"], "Arrow")
-        assert_equal(c["zero_copy_python_read"], "true")
-
-    def t4():
-        b = benchmark_planning_vs_execution(spark)
-        assert_equal(b["planning_sec"] >= 0.0, True)
-        assert_equal(b["execution_sec"] >= 0.0, True)
-        print(f"       planning: {b['planning_sec']*1000:.1f}ms, execution: {b['execution_sec']*1000:.1f}ms")
+        cache_res = benchmark_arrow_cache_vs_uncached(orders)
+        assert_equal(cache_res["speedup"] >= 1.0, True)
+        print(f"       Uncached: {cache_res['uncached_ms']:.1f}ms -> Cached: {cache_res['cached_ms']:.1f}ms ({cache_res['speedup']:.1f}x speedup)")
 
     for name, fn in [
-        ("1. small query latency", t1),
-        ("2. single partition plan verification", t2),
-        ("3. arrow cache concept", t3),
-        ("4. planning vs execution time", t4),
+        ("1. measure catalyst planning tax on small data", t1),
+        ("2. eliminate unnecessary shuffle exchanges", t2),
+        ("3. in-memory cache benchmark on repeated queries", t3),
     ]:
         check(name, fn)
 

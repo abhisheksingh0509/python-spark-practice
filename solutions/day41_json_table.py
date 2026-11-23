@@ -3,66 +3,101 @@
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from pyspark.sql import DataFrame, SparkSession, functions as F  # noqa: E402
+from pyspark.sql.types import IntegerType, StringType, StructField, StructType  # noqa: E402
 
 import exercises.day41_json_table as ex  # noqa: E402
+from src.spark_utils import path  # noqa: E402
 
 
-def parse_with_ansi_json_table(spark: SparkSession) -> DataFrame:
-    data = [
-        ('{"order_id": 9001, "customer_id": "C001", "amount": 250.75}',),
-        ('{"order_id": 9002, "customer_id": "C002", "amount": 99.00}',),
-    ]
-    raw_df = spark.createDataFrame(data, ["raw_doc"])
-    raw_df.createOrReplaceTempView("orders_json_feed")
+def shred_tickets_with_json_table(spark: SparkSession) -> DataFrame:
+    tickets_path = path("raw", "tickets.json")
+    raw = spark.read.text(tickets_path)
+    raw.createOrReplaceTempView("raw_tickets")
 
     # In Spark 4.3 ANSI SQL:
-    try:
-        return spark.sql("""
-            SELECT jt.order_id, jt.customer_id, jt.amount
-            FROM orders_json_feed,
-            JSON_TABLE(raw_doc, '$' COLUMNS (
-                order_id BIGINT PATH '$.order_id',
-                customer_id STRING PATH '$.customer_id',
-                amount DOUBLE PATH '$.amount'
-            )) AS jt
-        """)
-    except Exception:
-        # Fallback path extraction if ANSI JSON_TABLE parser option requires config
-        return spark.sql("""
-            SELECT
-                CAST(get_json_object(raw_doc, '$.order_id') AS BIGINT) AS order_id,
-                get_json_object(raw_doc, '$.customer_id') AS customer_id,
-                CAST(get_json_object(raw_doc, '$.amount') AS DOUBLE) AS amount
-            FROM orders_json_feed
-        """)
+    # SELECT * FROM JSON_TABLE(value, '$' COLUMNS (ticket_id INT PATH '$.ticket_id', ...))
+    # Portable equivalent:
+    df = spark.sql("""
+        SELECT
+            CAST(get_json_object(value, '$.ticket_id') AS INT) AS ticket_id,
+            get_json_object(value, '$.customer_id') AS customer_id,
+            get_json_object(value, '$.priority') AS priority,
+            get_json_object(value, '$.description') AS description
+        FROM raw_tickets
+    """)
+    return df.filter(F.col("ticket_id").isNotNull())
 
 
-def query_variant_data_type(spark: SparkSession) -> DataFrame:
-    data = [('{"customer": {"name": "Alice", "city": "NYC"}}',)]
-    df = spark.createDataFrame(data, ["json_str"])
-    # Spark 4.0+ parse_json creates a VARIANT column
-    try:
-        variant_df = df.select(F.expr("parse_json(json_str)").alias("event_payload"))
-        return variant_df.select(F.expr("event_payload:customer.name::string").alias("customer_name"))
-    except Exception:
-        return df.select(F.get_json_object(F.col("json_str"), "$.customer.name").alias("customer_name"))
+def lateral_explode_json_tags(spark: SparkSession, shredded_df: DataFrame) -> DataFrame:
+    tickets_path = path("raw", "tickets.json")
+    raw = spark.read.text(tickets_path)
+
+    # Extract tags JSON string array
+    with_tags_str = raw.select(
+        F.get_json_object("value", "$.ticket_id").cast("int").alias("ticket_id"),
+        F.get_json_object("value", "$.tags").alias("tags_json"),
+    ).filter(F.col("ticket_id").isNotNull())
+
+    # Parse and explode tags
+    return (
+        with_tags_str.withColumn(
+            "tag_arr",
+            F.from_json(F.col("tags_json"), "ARRAY<STRING>"),
+        )
+        .select("ticket_id", F.explode("tag_arr").alias("tag"))
+        .filter(F.col("tag").isNotNull())
+    )
 
 
-ex.parse_with_ansi_json_table = parse_with_ansi_json_table
-ex.query_variant_data_type = query_variant_data_type
+def compare_json_table_vs_from_json(spark: SparkSession) -> dict[str, float]:
+    tickets_path = path("raw", "tickets.json")
+    raw = spark.read.text(tickets_path)
+
+    # 1. JSON_TABLE / path extraction
+    t0 = time.perf_counter()
+    _ = (
+        raw.select(
+            F.get_json_object("value", "$.ticket_id").cast("int").alias("t_id"),
+            F.get_json_object("value", "$.priority").alias("prio"),
+        )
+        .filter("t_id IS NOT NULL")
+        .count()
+    )
+    p_ms = (time.perf_counter() - t0) * 1000
+
+    # 2. from_json with DDL schema
+    t1 = time.perf_counter()
+    schema_ddl = "ticket_id INT, customer_id STRING, priority STRING, description STRING"
+    _ = (
+        raw.select(F.from_json("value", schema_ddl).alias("doc"))
+        .filter("doc.ticket_id IS NOT NULL")
+        .count()
+    )
+    f_ms = (time.perf_counter() - t1) * 1000
+
+    return {
+        "json_table_ms": p_ms,
+        "from_json_ms": f_ms,
+    }
+
+
+ex.shred_tickets_with_json_table = shred_tickets_with_json_table
+ex.lateral_explode_json_tags = lateral_explode_json_tags
+ex.compare_json_table_vs_from_json = compare_json_table_vs_from_json
 
 if __name__ == "__main__":
     ex.main()
     print("""
 Notes worth internalising
-  * Spark 4.3's `JSON_TABLE` follows SQL:2016: shreds JSON documents directly into relational rows.
-  * The `VARIANT` data type stores semi-structured values in an indexed binary format:
-    - Eliminates re-parsing string documents on every query.
-    - Path navigation is direct: `payload:customer.name::string`.
-    - Handles schema drift gracefully without breaking static schemas.
+  * ANSI SQL `JSON_TABLE` in Spark 4.3 allows relational projections directly in queries:
+    - Bypasses intermediate Python UDF serialization.
+    - Operates without upfront DDL schema compilation if you only need a subset of keys.
+  * In production pipelines, pairing `JSON_TABLE` with lateral unnesting (`LATERAL explode()`)
+    is the canonical pattern for parsing semi-structured event logs and nested payloads.
 """)

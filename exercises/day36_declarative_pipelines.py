@@ -1,11 +1,14 @@
-"""Day 36 — Spark 4.3 Declarative Pipelines (SDP) Specification & Execution.
+"""Day 36 — Spark 4.3 Declarative Pipelines (SDP) on Semi-Structured Raw Tickets.
 
 Run:  python exercises/day36_declarative_pipelines.py
 
-Spark Declarative Pipelines (SDP) in Spark 4.3:
-  * Defining declared datasets with dependency resolution
-  * Distinguishing `@streaming_table` (append) from `@materialized_view` (stateful recompute)
-  * Declarative quality contracts: `@expect`, `@expect_or_drop`, `@expect_or_fail`
+Spark Declarative Pipelines (SDP) architecture on messy real-world data:
+  * Bronze: Raw ingest of `data/raw/tickets.json` with metadata columns
+  * Silver: Declared materialized view enforcing data quality expectations:
+    - `@expect("valid_ticket_id", "ticket_id IS NOT NULL")`
+    - `@expect_or_drop("valid_priority", "priority IN ('HIGH', 'MEDIUM', 'LOW', 'CRITICAL')")`
+  * Quarantine: Isolate failing records with violation reasons
+  * Gold: Business aggregation materialized view computing ticket resolution metrics
 """
 
 from __future__ import annotations
@@ -18,63 +21,89 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pyspark.sql import DataFrame, SparkSession, functions as F  # noqa: E402
 
 from src.asserts import assert_equal, check, header  # noqa: E402
-from src.spark_utils import get_spark, load  # noqa: E402
+from src.spark_utils import get_spark, path  # noqa: E402
 
 
-class DeclarativePipelineContext:
-    """Spark 4.3 Declarative Pipeline Definition Context."""
+def build_bronze_tickets(spark: SparkSession) -> DataFrame:
+    """Task 1. Ingest `data/raw/tickets.json` into a Bronze streaming table.
 
-    def __init__(self, spark: SparkSession):
-        self.spark = spark
-        self.tables: dict[str, DataFrame] = {}
-        self.expectations: dict[str, list[tuple[str, str, str]]] = {}
-
-    def streaming_table(self, name: str, source_df: DataFrame):
-        """Declare an append-only ingestion stream."""
-        self.tables[name] = source_df
-
-    def materialized_view(self, name: str, query_fn):
-        """Declare a materialized view derived from upstream tables."""
-        self.tables[name] = query_fn(self)
-
-    def expect_or_drop(self, table_name: str, rule_name: str, predicate: str):
-        """Enforce data quality expectation; rows violating predicate are dropped."""
-        self.expectations.setdefault(table_name, []).append((rule_name, predicate, "drop"))
-
-
-def define_sdp_medallion_graph(ctx: DeclarativePipelineContext) -> None:
-    """Task 1. Define Bronze, Silver, and Gold in the Declarative Pipeline context:
-      - bronze: ingest raw orders with `_ingest_ts`
-      - silver: materialized view filtering out null status, amount >= 0, deduplicated on order_id
-      - gold: aggregate revenue by status
+    TODO:
+      - Read `data/raw/tickets.json` as text.
+      - Attach metadata:
+        `_ingest_ts` (current timestamp)
+        `_source_file` (literal 'raw/tickets.json')
+    Return DataFrame with columns: [value, _ingest_ts, _source_file].
     """
     raise NotImplementedError
 
 
-def execute_sdp_pipeline(ctx: DeclarativePipelineContext) -> dict[str, int]:
-    """Task 2. Trigger pipeline resolution and update.
-    Apply quality expectations, compute tables, and return row counts for each table:
-      {'bronze': count, 'silver': count, 'gold': count}
+def parse_and_apply_expectations(bronze_df: DataFrame) -> tuple[DataFrame, DataFrame]:
+    """Task 2. Build Silver Materialized View with Data Quality Expectations.
+
+    TODO:
+      - Extract from JSON `value`:
+        ticket_id (INT)
+        customer_id (STRING)
+        priority (STRING)
+        description (STRING)
+      - Evaluate expectations:
+        Rule 1: ticket_id IS NOT NULL
+        Rule 2: priority IN ('HIGH', 'MEDIUM', 'LOW', 'CRITICAL')
+      - Split into:
+        `silver_valid`: rows satisfying ALL rules
+        `quarantine`: rows failing at least one rule, with column `violation_reason`
+    Return (silver_valid, quarantine).
+    """
+    raise NotImplementedError
+
+
+def build_gold_ticket_metrics(silver_df: DataFrame) -> DataFrame:
+    """Task 3. Build Gold summary materialized view.
+
+    TODO: Aggregate by `priority`:
+      - `ticket_count`: count of ticket_id
+      - `unique_customers`: distinct count of customer_id
+    Order by `ticket_count` descending.
     """
     raise NotImplementedError
 
 
 def main() -> None:
-    header("Day 36 — Spark 4.3 Declarative Pipelines (SDP)")
+    header("Day 36 — Declarative Pipelines & Expectations Engine")
     spark = get_spark("day36", shuffle_partitions=4)
-    ctx = DeclarativePipelineContext(spark)
 
-    def t1_t2():
-        define_sdp_medallion_graph(ctx)
-        counts = execute_sdp_pipeline(ctx)
-        assert_equal(counts["bronze"] > 0, True)
-        assert_equal(counts["silver"] > 0, True)
-        assert_equal(counts["gold"] > 0, True)
-        assert_equal(counts["silver"] <= counts["bronze"], True, "silver filters should drop invalid/duplicate rows")
-        print(f"       Pipeline executed: Bronze={counts['bronze']}, Silver={counts['silver']}, Gold={counts['gold']}")
+    bronze = None
+    silver = None
+    quarantine = None
+
+    def t1():
+        nonlocal bronze
+        bronze = build_bronze_tickets(spark)
+        assert_equal("_ingest_ts" in bronze.columns, True)
+        assert_equal("_source_file" in bronze.columns, True)
+        assert_equal(bronze.count() > 0, True)
+        print(f"       Bronze ingested {bronze.count()} raw ticket records.")
+
+    def t2():
+        nonlocal silver, quarantine
+        silver, quarantine = parse_and_apply_expectations(bronze)
+        assert_equal(silver.filter("ticket_id IS NULL").count(), 0)
+        assert_equal(silver.count() > 0, True)
+        assert_equal(quarantine.count() > 0, True, "Dirty tickets file must have quarantined records")
+        assert_equal("violation_reason" in quarantine.columns, True)
+        print(f"       Silver passed: {silver.count()} rows | Quarantined: {quarantine.count()} defective rows")
+
+    def t3():
+        gold = build_gold_ticket_metrics(silver)
+        assert_equal(gold.columns, ["priority", "ticket_count", "unique_customers"])
+        assert_equal(gold.count() > 0, True)
+        p = gold.first()
+        print(f"       Gold Top Priority: {p['priority']} ({p['ticket_count']} tickets, {p['unique_customers']} customers)")
 
     for name, fn in [
-        ("1 & 2. declarative sdp medallion pipeline execution", t1_t2),
+        ("1. bronze raw ingest with metadata", t1),
+        ("2. silver expectations engine & quarantine split", t2),
+        ("3. gold business aggregation view", t3),
     ]:
         check(name, fn)
 
