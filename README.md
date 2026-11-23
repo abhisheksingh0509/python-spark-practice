@@ -1,4 +1,4 @@
-# 30-Day Big Data Interview Prep — Spark · Python · SQL (batch-focused)
+# 44-Day Big Data Interview Prep — Spark 4.x · Python · SQL (batch-focused)
 
 Built for a senior data engineer (~10 yrs) who needs to get the *typing muscle* and the
 *explain-it-out-loud muscle* back before interviews. Every day has three parts:
@@ -15,10 +15,10 @@ No cloud account needed.
 ## Setup (once)
 
 ```bash
-uv venv --python 3.13 .venv                                  # already done
-uv pip install --python .venv/bin/python -r requirements.txt # already done
-.venv/bin/python -m src.datagen                              # already done — regenerate any time
-source .venv/bin/activate                                    # do this each session
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python -m src.datagen
 ```
 
 Verify:
@@ -42,7 +42,7 @@ Rule: if you can't explain *why* an answer is right in 3 sentences, it isn't lea
 
 ---
 
-## The 30-day plan
+## The 44-day plan
 
 ### Week 1 — Python & SQL foundations (get the fingers back)
 | Day | Topic | Questions | Exercise |
@@ -94,6 +94,24 @@ Rule: if you can't explain *why* an answer is right in 3 sentences, it isn't lea
 | 29 | Ecosystem tidbits: YARN/K8s, EMR/Databricks/Glue, cost, security, governance | `qa/week5.md` |
 | 30 | **Mock round**: 1 coding + 1 Spark deep-dive + 1 SQL + 1 design + STAR stories | `qa/week5.md`, `system_design/05_mock_round.md` |
 
+### Week 6 — Spark 4.x Modern Architecture & Extensions
+| Day | Topic | Questions | Exercise |
+|---|---|---|---|
+| 31 | Spark Connect: Decoupled client-server gRPC architecture | `qa/week6.md` | `exercises/day31_spark_connect.py` |
+| 32 | Spark Connect Monitoring: Observability, operation IDs & metrics | `qa/week6.md` | `exercises/day32_connect_monitoring.py` |
+| 33 | Project Feather: Small-data & single-node execution acceleration | `qa/week6.md` | `exercises/day33_project_feather.py` |
+| 34 | Arrow UDF & UDTF: Vectorized table functions & boundary elimination | `qa/week6.md` | `exercises/day34_arrow_udf_udtf.py` |
+| 35 | Zero-Copy Interop: Spark 4.0 ↔ Polars ↔ DuckDB via Arrow | `qa/week6.md` | `exercises/day35_zero_copy_interop.py` |
+| 36 | Declarative Pipelines (SDP): Materialized views, streaming tables & DAG | `qa/week6.md` | `exercises/day36_declarative_pipelines.py` |
+| 37 | Auto CDC: Declarative SCD Type 1 & Type 2 (`apply_changes`) | `qa/week6.md` | `exercises/day37_auto_cdc.py` |
+| 38 | Pipeline Shuffle: Concurrent stage scheduling & non-blocking barriers | `qa/week6.md` | `exercises/day38_pipeline_shuffle.py` |
+| 39 | Custom Python Data Sources: Native Spark 4.0 DataSource API | `qa/week6.md` | `exercises/day39_custom_python_datasource.py` |
+| 40 | DataSource V2 (DSv2): Storage pushdowns, pruning & custom metrics | `qa/week6.md` | `exercises/day40_datasource_v2.py` |
+| 41 | JSON_TABLE & VARIANT: Native semi-structured SQL shredding | `qa/week6.md` | `exercises/day41_json_table.py` |
+| 42 | Profiling, Diagnostics & Metric Mode: CBO cost plans & metrics | `qa/week6.md` | `exercises/day42_profiling_diagnostics.py` |
+| 43 | DataFrame.zip: Positional alignment & arrays_zip | `qa/week6.md` | `exercises/day43_dataframe_zip.py` |
+| 44 | **Capstone Pipeline**: End-to-end modern Spark 4.x lakehouse pipeline | `qa/week6.md` | `exercises/day44_capstone.py` |
+
 ---
 
 ## Repo layout
@@ -106,10 +124,9 @@ src/datagen.py         builds data/ — dirty on purpose (skew, dupes, nulls, sm
 conf/log4j2.properties quiet Spark logging (Spark 4 dumps 400 Scala frames by default)
 conftest.py            session-scoped SparkSession fixture for pytest
 data/                  customers/ products/ orders/ order_items/ events/ raw/ _scratch/
-qa/week1..week5.md     question bank with expected answers (~170 questions)
-exercises/             your workspace — TODOs + self-grading check()
-solutions/             reference answers — open only after you've tried
-tests/test_day03.py    the shape a real Spark test suite takes; copy it
+qa/week1..week6.md     question bank with expected answers (~225 questions)
+exercises/             your workspace — TODOs + self-grading check() (Days 01-44)
+solutions/             reference answers — open only after you've tried (Days 01-44)
 system_design/         5 written case studies with the answer an interviewer wants
 run_all_solutions.py   smoke-run every day; use it to confirm the repo is healthy
 LOG.md                 your daily miss-list + the 5 STAR stories to rehearse
@@ -118,12 +135,13 @@ LOG.md                 your daily miss-list + the 5 STAR stories to rehearse
 Useful commands:
 
 ```bash
-python exercises/day13_skew.py        # today's work
-python solutions/day13_skew.py        # the reference answer, with commentary
+python exercises/day13_skew.py                 # classic tuning practice
+python exercises/day31_spark_connect.py        # Spark 4.3 feature practice
+python solutions/day31_spark_connect.py        # reference answer with commentary
 python exercises/day07_spark_anatomy.py --ui   # pause so you can open localhost:4040
-pytest tests/ -q                      # the pytest example suite
-python run_all_solutions.py           # health check, ~4 min
-python -m src.datagen --scale 10      # 10x data when laptop-scale stops hurting
+pytest tests/ -q                               # the pytest example suite
+python run_all_solutions.py                    # health check all 44 days
+python -m src.datagen --scale 10               # 10x data when laptop-scale stops hurting
 ```
 
 ## The dataset

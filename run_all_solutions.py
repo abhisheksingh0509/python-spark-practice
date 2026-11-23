@@ -2,7 +2,7 @@
 
 Use it to confirm the repo is healthy after regenerating data or changing src/.
 
-    python run_all_solutions.py            # all 24
+    python run_all_solutions.py            # all coding days (Days 01-24, 31-44)
     python run_all_solutions.py 5 6 7      # just those days
 """
 

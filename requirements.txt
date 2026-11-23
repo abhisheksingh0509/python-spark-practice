@@ -1,5 +1,6 @@
-pyspark==4.0.1
+pyspark>=4.3.0
 duckdb>=1.1
 pandas>=2.2
 pyarrow>=17
 pytest>=8.0
+polars>=1.0
